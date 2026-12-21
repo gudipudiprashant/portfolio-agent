@@ -1,0 +1,12 @@
+# User data: profiles, holdings and run history. Never commit.
+data/
+*.db
+
+# Holdings exports, in case one is dropped in the folder
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+
+.DS_Store

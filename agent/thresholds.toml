@@ -1,0 +1,15 @@
+# Thresholds for the thesis check and the "changed since last run" list. They apply to every profile.
+
+# REVIEW when a stock is above about this multiple of its cost.
+stretch_x_cost = 5
+
+# Positions under this % of the portfolio are a watchlist (WATCH).
+small_position_weight_pct = 1
+
+# Hysteresis: a threshold is flagged when crossed, but flagged again on the way back only after
+# moving this % past it (5x up, but back below only at 4.75x), so a price hovering at a line stays quiet.
+buffer_pct = 5
+
+# After a threshold flag, that stock's further threshold flags are held back for this many runs.
+# Verdict changes are never held back.
+cooldown_runs = 3

@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$title · Portfolio check</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a href="/" class="brand">Portfolio check</a>
+  <nav>$switcher <a class="btn ghost" href="/new">New profile</a></nav>
+</header>
+<main>
+$status
+$results
+
+<details class="editor" $form_open>
+<summary><h2>$form_title</h2><span class="muted">$count holdings</span></summary>
+<form method="post" action="$action" id="profile">
+  <label>Profile name <input name="name" value="$name" required></label>
+  <label>Thesis <span class="muted">what kinds of company you want to own, and why</span>
+    <textarea name="thesis" rows="7" required>$thesis</textarea></label>
+  <label>Style rules <span class="muted">how you act: when you'd trim, add or sell, what to ignore</span>
+    <textarea name="style_rules" rows="7">$style_rules</textarea></label>
+
+  <h3>Holdings</h3>
+  <div class="import">
+    <label class="btn ghost">Load Zerodha holdings CSV <input type="file" accept=".csv,text/csv" id="csvfile" hidden></label>
+    <span class="muted">or paste CSV rows (Instrument, Qty., Avg. cost, or ticker, qty, price):</span>
+    <textarea id="csvpaste" rows="2" placeholder="INFY,10,1500"></textarea>
+    <button type="button" class="btn ghost" id="csvload">Replace rows with pasted CSV</button>
+  </div>
+  <table class="holdings">
+    <thead><tr><th>Ticker (NSE)</th><th>Quantity</th><th>Buy price (₹)</th><th></th></tr></thead>
+    <tbody id="rows">$rows</tbody>
+  </table>
+  <button type="button" class="btn ghost" id="addrow">+ Add holding</button>
+  <div class="actions"><button class="btn" type="submit">$submit</button></div>
+</form>
+</details>
+<div class="actions">$rerun</div>
+</main>
+<footer>Verdicts come from Claude judging your thesis against price data only. Not financial advice.</footer>
+
+<template id="rowtpl">$row_tpl</template>
+<script>
+var rows = document.getElementById("rows");
+function addRow(t, q, p) {
+  var tr = document.getElementById("rowtpl").content.firstElementChild.cloneNode(true);
+  var ins = tr.querySelectorAll("input");
+  if (t !== undefined) { ins[0].value = t; ins[1].value = q; ins[2].value = p; }
+  rows.appendChild(tr); return ins[0];
+}
+document.getElementById("addrow").onclick = function () { addRow().focus(); };
+rows.addEventListener("click", function (ev) {
+  if (ev.target.classList.contains("rm")) ev.target.closest("tr").remove();
+});
+function parseCSV(text) {
+  var lines = text.trim().split(/\r?\n/).filter(Boolean);
+  var split = function (l) { return l.split(",").map(function (c) { return c.trim().replace(/^"|"$$/g, ""); }); };
+  var head = split(lines[0]).map(function (h) { return h.toLowerCase(); });
+  var it = head.indexOf("instrument"), iq = head.indexOf("qty."), ic = head.indexOf("avg. cost");
+  var hasHead = it >= 0 && iq >= 0 && ic >= 0;
+  if (!hasHead) { it = 0; iq = 1; ic = 2; }
+  return lines.slice(hasHead ? 1 : 0).map(split).filter(function (c) { return c[it]; })
+              .map(function (c) { return [c[it], c[iq], c[ic]]; });
+}
+function load(text) {
+  var got = parseCSV(text);
+  if (!got.length) { alertBox("No holdings found in that CSV."); return; }
+  rows.innerHTML = "";
+  got.forEach(function (r) { addRow(r[0], r[1], r[2]); });
+  addRow();
+  alertBox("Loaded " + got.length + " holdings. Review them, then save.");
+}
+function alertBox(msg) {
+  var el = document.getElementById("csvmsg") || document.createElement("p");
+  el.id = "csvmsg"; el.className = "muted"; el.textContent = msg;
+  document.querySelector(".import").appendChild(el);
+}
+document.getElementById("csvfile").onchange = function () {
+  var f = this.files[0]; if (!f) return;
+  var r = new FileReader(); r.onload = function () { load(r.result); }; r.readAsText(f);
+};
+document.getElementById("csvload").onclick = function () { load(document.getElementById("csvpaste").value); };
+document.getElementById("profile").addEventListener("submit", function () {
+  var b = this.querySelector("[type=submit]"); b.disabled = true; b.textContent = "Starting…";
+});
+if ($running) {
+  setInterval(function () {
+    fetch("/p/" + $pid + "/status").then(function (r) { return r.json(); }).then(function (s) {
+      if (!s.running) location.reload();
+    });
+  }, 3000);
+}
+</script>
+</body>
+</html>
