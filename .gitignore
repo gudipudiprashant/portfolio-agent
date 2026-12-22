@@ -13,3 +13,11 @@ __pycache__/
 
 # Local virtualenv
 .venv/
+
+# Secrets: connection strings written by `neon init` / `neon checkout`. Never commit.
+.env
+.env.*
+
+# Node packages installed by `neon init`
+node_modules/
+.neon

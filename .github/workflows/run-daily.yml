@@ -15,8 +15,17 @@ jobs:
           APP_URL: ${{ secrets.APP_URL }}         # e.g. https://portfolio-agent.onrender.com
           RUN_SECRET: ${{ secrets.RUN_SECRET }}
         run: |
-          # A free Render service sleeps when idle and takes about a minute to wake, hence the long timeout and retries.
-          curl --fail-with-body --silent --show-error \
-            --max-time 180 --retry 3 --retry-delay 30 --retry-all-errors \
-            -X POST -H "X-Run-Secret: ${RUN_SECRET}" \
-            "${APP_URL%/}/run-daily"
+          # A free Render service sleeps when idle and takes about a minute to wake, so a timeout, a connection
+          # error or a 5xx is retried. A 4xx (such as 403 for a wrong RUN_SECRET) fails at once: a retry can't fix it.
+          for attempt in 1 2 3 4; do
+            rm -f body.txt
+            code=$(curl --silent --show-error --max-time 180 -o body.txt -w '%{http_code}' \
+              -X POST -H "X-Run-Secret: ${RUN_SECRET}" "${APP_URL%/}/run-daily") || code=000
+            cat body.txt 2>/dev/null || true; echo " (attempt ${attempt}: HTTP ${code})"
+            case "$code" in
+              2??) exit 0 ;;
+              4??) echo "::error::The app refused the request (HTTP ${code}). Check that RUN_SECRET matches Render's."; exit 1 ;;
+            esac
+            [ "$attempt" -lt 4 ] && sleep 30
+          done
+          echo "::error::The app did not answer after 4 attempts."; exit 1
