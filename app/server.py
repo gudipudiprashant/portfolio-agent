@@ -1,25 +1,42 @@
-"""Local web app around the portfolio agent. Standard library only.
-    python3 -m app.server            (or ./run_app.sh)   -> http://localhost:8000
+"""Web app around the portfolio agent. Standard library HTTP; Postgres through app/db.py.
+    python3 -m app.server   -> binds HOST (default 0.0.0.0) on PORT (default 8000)
+Profiles live at unguessable /p/<slug> URLs; a cookie remembers the visitor's own profile.
+POST /run-daily (header X-Run-Secret = RUN_SECRET) re-checks every profile, for the scheduled job.
 """
-import datetime as dt, html, json, os, re, threading, time, traceback
+import datetime as dt, hmac, html, json, os, re, threading, time, traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from string import Template
 from urllib.parse import parse_qs, quote, urlsplit
 from . import db
-from .jobs import run_profile
+from agent.check import cost_usd
+from .jobs import run_all, run_profile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", 8000))
+RUN_SECRET = os.environ.get("RUN_SECRET", "")
+CHECKS_PER_PROFILE = int(os.environ.get("CHECKS_PER_PROFILE", 10))  # checks per profile per India-time day
+CHECKS_PER_DAY = int(os.environ.get("CHECKS_PER_DAY", 50))          # backstop across all profiles: new profiles are free to create
+USD_INR = float(os.environ.get("USD_INR", 96))                 # for showing each run's cost in rupees
+DISCLAIMER = "Holdings and theses are sent to an AI model; this checks your own thesis and is not investment advice."
+SLUG = r"[A-Za-z0-9_-]{8,40}"
 LABELS = dict(KEEP="Hold", ADD="Add", TRIM="Trim", SELL="Sell", REVIEW="Review", WATCH="Watch")
 e = html.escape
 
-# Background runs, keyed by profile id. A full portfolio check takes a minute or two.
+# Background runs, keyed by profile id. A check takes a minute or two.
 RUNNING, ERRORS, LOCK = {}, {}, threading.Lock()
+DAILY = {"running": False}
 
 
 def start_run(pid, asof=None):
+    """Starts a background check unless one is running or today's limit is reached. Returns an error message or None."""
     with LOCK:
-        if pid in RUNNING: return
+        if pid in RUNNING: return None
+        c = db.connect()
+        try: over = db.take_check_quota(c, pid, CHECKS_PER_PROFILE, CHECKS_PER_DAY)
+        finally: c.close()
+        if over == "profile": return f"This profile has used its {CHECKS_PER_PROFILE} checks for today. The limit resets at midnight India time."
+        if over == "total": return "The app has reached its overall limit of checks for today. Try again after midnight India time."
         RUNNING[pid] = time.time(); ERRORS.pop(pid, None)
     def work():
         try: run_profile(pid, asof)
@@ -28,6 +45,26 @@ def start_run(pid, asof=None):
         finally:
             with LOCK: RUNNING.pop(pid, None)
     threading.Thread(target=work, daemon=True).start()
+    return None
+
+
+def start_daily():
+    """Re-checks every profile, one at a time, in the background. Returns False if a daily run is already going."""
+    with LOCK:
+        if DAILY["running"]: return False
+        DAILY["running"] = True
+    def skip(pid):
+        if pid in RUNNING: return True
+        c = db.connect()
+        try: return db.take_check_quota(c, pid, CHECKS_PER_PROFILE, CHECKS_PER_DAY) is not None
+        finally: c.close()
+    def work():
+        try:
+            ok, failed = run_all(skip=skip, log=lambda m: print("[run-daily]", m, flush=True))
+            print(f"[run-daily] done: {ok} ok, {failed} failed", flush=True)
+        finally: DAILY["running"] = False
+    threading.Thread(target=work, daemon=True).start()
+    return True
 
 
 def parse_form(body):
@@ -68,7 +105,11 @@ def claude_html(run):
     if not t: return ""
     replies = "".join(f"<h3>Reply{' ' + str(i+1) if len(t['replies']) > 1 else ''}</h3><pre>{e(r)}</pre>" for i, r in enumerate(t["replies"]))
     retry = " (retried once: the first reply was missing verdicts)" if len(t["replies"]) > 1 else ""
-    return (f"<details class='transcript'><summary>What Claude saw and said{retry}</summary>"
+    cost = ""
+    if t.get("usage"):
+        i, o, usd = cost_usd(t["usage"])
+        cost = f" · {e(t.get('model', ''))}: {i:,} input + {o:,} output tokens ≈ ${usd:.4f} (₹{usd*USD_INR:.2f})"
+    return (f"<details class='transcript'><summary>What Claude saw and said{retry}{cost}</summary>"
             f"<h3>Prompt</h3><pre>{e(t['prompt'])}</pre>{replies}</details>")
 
 
@@ -125,109 +166,129 @@ def holding_row(h=None):
             f"<td><button type=button class='link rm' aria-label='Remove row'>×</button></td></tr>")
 
 
-def page(profile, profiles, run=None, errors=(), dates=(), notice=""):
-    pid = profile["id"]
+def page(profile, run=None, errors=(), dates=(), notice=""):
+    pid, slug = profile["id"], profile.get("slug")
     running = pid in RUNNING
     status = ""
-    if running: status = f"<p class='status' id=status data-pid='{pid}'>Running the thesis check: fetching prices, then asking Claude. A full portfolio takes a minute or two. This page refreshes when it's done.</p>"
+    if running: status = "<p class='status' id=status>Running the thesis check: fetching prices, then asking Claude. This page refreshes when it's done.</p>"
     elif pid in ERRORS: status = f"<p class='warn'>The last check failed: {e(ERRORS[pid])}</p>"
     if notice: status += f"<p class='status'>{e(notice)}</p>"
     if errors: status += "<div class='warn'><b>Fix these first:</b><ul>" + "".join(f"<li>{e(x)}</li>" for x in errors) + "</ul></div>"
-    opts = "".join(f"<option value='{x['id']}'{' selected' if x['id'] == pid else ''}>{e(x['name'])} (#{x['id']})</option>" for x in profiles)
-    switcher = (f"<form class=switch onsubmit=\"location='/p/'+this.p.value;return false\"><select name=p onchange='this.form.requestSubmit()'>{opts}</select></form>" if profiles else "")
     is_new = pid is None
     tpl = Template(open(os.path.join(HERE, "templates", "index.html")).read())
     return tpl.substitute(
-        title=e(profile["name"]), switcher=switcher, status=status,
+        title=e(profile["name"]), status=status, disclaimer=e(DISCLAIMER),
         results=results_html(run, pid) if not is_new else "",
-        action="/new" if is_new else f"/p/{pid}",
+        action="/new" if is_new else f"/p/{slug}",
         form_title="New profile" if is_new else "Your thesis and holdings",
         form_open="open" if (is_new or not run or errors) else "",
         name=e(profile["name"]), thesis=e(profile["thesis"]), style_rules=e(profile["style_rules"]),
         rows="".join(holding_row(h) for h in profile["holdings"]) + holding_row(),
         count=len(profile["holdings"]),
         submit="Create profile and run check" if is_new else "Save and run check",
-        rerun="" if is_new else tools_html(pid, running, run, dates),
-        row_tpl=holding_row(), running="true" if running else "false", pid=json.dumps(pid))
+        rerun="" if is_new else tools_html(slug, running, run, dates),
+        row_tpl=holding_row(), running="true" if running else "false", slug=json.dumps(slug))
 
 
-def tools_html(pid, running, run, dates):
+def tools_html(slug, running, run, dates):
     dis = "disabled" if running else ""
     today = dt.date.today().isoformat()
-    out = (f"<form method=post action='/p/{pid}/rerun' class=inline><button {dis}>Re-run check</button>"
+    out = (f"<form method=post action='/p/{slug}/rerun' class=inline><button {dis}>Re-run check</button>"
            f"<label class=inline-label>as of <input type=date name=asof max='{today}'></label></form>"
-           "<span class='muted small'>Leave the date empty for the latest prices. A past date uses the last close on or before it.</span>")
+           "<span class='muted small'>Leave the date empty for the latest prices. A past date uses the last close on or before it.</span>"
+           "<p class='muted small'>This page's address is private to you: bookmark it, as it's the only way back to this profile from another browser.</p>")
     if len(dates) > 1:
         opts = "".join(f"<option value='{d}'{' selected' if run and d == run['date'] else ''}>{d}</option>" for d in dates)
-        out += f"<form method=get action='/p/{pid}' class=inline><label class=inline-label>Past runs <select name=date onchange='this.form.submit()'>{opts}</select></label></form>"
+        out += f"<form method=get action='/p/{slug}' class=inline><label class=inline-label>Past runs <select name=date onchange='this.form.submit()'>{opts}</select></label></form>"
     return out
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send(self, code, body, ctype="text/html; charset=utf-8"):
+    def send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b)))
-        self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(b)
+        self.send_header("Cache-Control", "no-store"); self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")  # profile URLs are the only key; don't leak them in Referer
+        for k, v in headers: self.send_header(k, v)
+        self.end_headers(); self.wfile.write(b)
 
-    def redirect(self, to):
-        self.send_response(303); self.send_header("Location", to); self.end_headers()
+    def redirect(self, to, cookie_slug=None):
+        self.send_response(303); self.send_header("Location", to); self.send_header("Referrer-Policy", "no-referrer")
+        if cookie_slug:
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            self.send_header("Set-Cookie", f"profile={cookie_slug}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax{secure}")
+        self.end_headers()
+
+    def cookie_slug(self):
+        m = re.search(rf"(?:^|;\s*)profile=({SLUG})(?:;|$)", self.headers.get("Cookie", ""))
+        return m and m[1]
 
     def do_GET(self):
         u = urlsplit(self.path); path, qs = u.path, parse_qs(u.query)
+        if path == "/healthz": return self.send(200, "ok", "text/plain")
+        if path == "/static/style.css":
+            return self.send(200, open(os.path.join(HERE, "static", "style.css"), "rb").read(), "text/css; charset=utf-8")
         c = db.connect()
         try:
             if path == "/":
-                pid = db.latest_profile_id(c)
-                return self.redirect(f"/p/{pid}" if pid else "/new")
+                slug = self.cookie_slug()
+                return self.redirect(f"/p/{slug}" if slug and db.get_profile_by_slug(c, slug) else "/new")
             if path == "/new":
-                profiles = db.list_profiles(c)
-                blank = dict(id=None, name="My portfolio" if not profiles else f"Profile {len(profiles)+1}", thesis="", style_rules="", holdings=[])
-                return self.send(200, page(blank, profiles))
-            if path == "/static/style.css":
-                return self.send(200, open(os.path.join(HERE, "static", "style.css"), "rb").read(), "text/css; charset=utf-8")
-            m = re.fullmatch(r"/p/(\d+)(/status)?", path)
+                return self.send(200, page(dict(id=None, name="My portfolio", thesis="", style_rules="", holdings=[])))
+            m = re.fullmatch(rf"/p/({SLUG})(/status)?", path)
             if m:
-                pid = int(m[1]); p = db.get_profile(c, pid)
+                p = db.get_profile_by_slug(c, m[1])
                 if not p: return self.send(404, "No such profile. <a href='/'>Home</a>")
+                pid = p["id"]
                 if m[2]: return self.send(200, json.dumps(dict(running=pid in RUNNING, error=ERRORS.get(pid))), "application/json")
                 want = (qs.get("date") or [""])[0]
                 run = db.run_on_or_before(c, pid, want) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", want) else db.latest_run(c, pid)
                 notice = (qs.get("notice") or [""])[0][:300]
-                return self.send(200, page(p, db.list_profiles(c), run, dates=db.run_dates(c, pid), notice=notice))
+                return self.send(200, page(p, run, dates=db.run_dates(c, pid), notice=notice))
             self.send(404, "Not found")
         finally: c.close()
 
     def do_POST(self):
         path = self.path.split("?")[0]
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 200_000: return self.send(413, "Form too large")
+        body = self.rfile.read(length).decode()
+        if path == "/run-daily":
+            given = self.headers.get("X-Run-Secret", "")
+            if not RUN_SECRET or not hmac.compare_digest(given.encode(), RUN_SECRET.encode()):
+                return self.send(403, json.dumps(dict(error="forbidden")), "application/json")
+            started = start_daily()
+            return self.send(202, json.dumps(dict(started=started, note=None if started else "a daily run is already in progress")), "application/json")
         c = db.connect()
         try:
-            m = re.fullmatch(r"/p/(\d+)/rerun", path)
+            m = re.fullmatch(rf"/p/({SLUG})/rerun", path)
             if m:
-                pid = int(m[1])
-                if not db.get_profile(c, pid): return self.send(404, "No such profile.")
+                p = db.get_profile_by_slug(c, m[1])
+                if not p: return self.send(404, "No such profile.")
+                slug = p["slug"]
                 raw = (parse_qs(body).get("asof") or [""])[0].strip()
                 try: asof = dt.date.fromisoformat(raw) if raw else None
-                except ValueError: return self.redirect(f"/p/{pid}?notice=" + quote(f"'{raw}' is not a date."))
-                if asof and asof > dt.date.today(): return self.redirect(f"/p/{pid}?notice=" + quote("Pick today or an earlier date."))
-                start_run(pid, asof)
-                return self.redirect(f"/p/{pid}" + (f"?date={asof}" if asof else ""))
-            m = re.fullmatch(r"/p/(\d+)|/new", path)
+                except ValueError: return self.redirect(f"/p/{slug}?notice=" + quote(f"'{raw}' is not a date."))
+                if asof and asof > dt.date.today(): return self.redirect(f"/p/{slug}?notice=" + quote("Pick today or an earlier date."))
+                err = start_run(p["id"], asof)
+                if err: return self.redirect(f"/p/{slug}?notice=" + quote(err))
+                return self.redirect(f"/p/{slug}" + (f"?date={asof}" if asof else ""))
+            m = re.fullmatch(rf"/p/({SLUG})|/new", path)
             if not m: return self.send(404, "Not found")
-            pid = int(m[1]) if m[1] else None
-            if pid is not None and not db.get_profile(c, pid): return self.send(404, "No such profile.")
+            existing = db.get_profile_by_slug(c, m[1]) if m[1] else None
+            if m[1] and not existing: return self.send(404, "No such profile.")
             form, errors = parse_form(body)
             if errors:
-                form["id"] = pid
-                return self.send(400, page(form, db.list_profiles(c), pid and db.latest_run(c, pid), errors))
-            pid = db.save_profile(c, pid, form["name"], form["thesis"], form["style_rules"], form["holdings"])
-            start_run(pid)
-            self.redirect(f"/p/{pid}")
+                form.update(id=existing and existing["id"], slug=existing and existing["slug"])
+                return self.send(400, page(form, existing and db.latest_run(c, existing["id"]), errors))
+            pid, slug = db.save_profile(c, existing and existing["id"], form["name"], form["thesis"], form["style_rules"], form["holdings"])
+            err = start_run(pid)
+            self.redirect(f"/p/{slug}" + (f"?notice={quote(err)}" if err else ""), cookie_slug=slug)
         finally: c.close()
 
     def log_message(self, fmt, *args): pass
 
 
 if __name__ == "__main__":
-    print(f"Portfolio app on http://localhost:{PORT}  (database: {db.DB_PATH})")
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    print(f"Portfolio app listening on {HOST}:{PORT}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

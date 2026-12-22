@@ -9,7 +9,7 @@
 <body>
 <header class="top">
   <a href="/" class="brand">Portfolio check</a>
-  <nav>$switcher <a class="btn ghost" href="/new">New profile</a></nav>
+  <nav><a class="btn ghost" href="/new">New profile</a></nav>
 </header>
 <main>
 $status
@@ -36,12 +36,13 @@ $results
     <tbody id="rows">$rows</tbody>
   </table>
   <button type="button" class="btn ghost" id="addrow">+ Add holding</button>
+  <p class="disclaimer">$disclaimer</p>
   <div class="actions"><button class="btn" type="submit">$submit</button></div>
 </form>
 </details>
 <div class="actions">$rerun</div>
 </main>
-<footer>Verdicts come from Claude judging your thesis against price data only. Not financial advice.</footer>
+<footer>$disclaimer</footer>
 
 <template id="rowtpl">$row_tpl</template>
 <script>
@@ -89,7 +90,7 @@ document.getElementById("profile").addEventListener("submit", function () {
 });
 if ($running) {
   setInterval(function () {
-    fetch("/p/" + $pid + "/status").then(function (r) { return r.json(); }).then(function (s) {
+    fetch("/p/" + $slug + "/status").then(function (r) { return r.json(); }).then(function (s) {
       if (!s.running) location.reload();
     });
   }, 3000);

@@ -1,10 +1,10 @@
-"""Run the agent for a stored profile and save the result. Used by the web app, and by a scheduled job:
+"""Run the agent for stored profiles and save the results. Used by the web app, POST /run-daily, and the CLI:
 
-    python3 -m app.jobs 1                       # run profile 1 with the latest prices
-    python3 -m app.jobs --all                   # run every profile
-    python3 -m app.jobs 1 --asof 2026-12-17     # run as of an earlier date (last close on or before it)
+    python3 -m app.jobs --all                         # run every profile with the latest prices
+    python3 -m app.jobs <slug> [<slug>...]            # run the profiles at /p/<slug>
+    python3 -m app.jobs <slug> --asof 2026-12-17      # as of an earlier date (last close on or before it)
 """
-import argparse, datetime as dt, sys
+import argparse, datetime as dt, sys, traceback
 from agent import run_check
 from . import db
 
@@ -24,19 +24,39 @@ def run_profile(pid, asof=None, ask=None):
         c.close()
 
 
+def run_all(skip=lambda pid: False, ask=None, log=print):
+    """Runs every profile one after another; one failure doesn't stop the rest. Returns (ok, failed) counts."""
+    c = db.connect()
+    try: ids = db.all_profile_ids(c)
+    finally: c.close()
+    ok = failed = 0
+    for pid in ids:
+        if skip(pid): continue
+        try:
+            run = run_profile(pid, ask=ask); ok += 1
+            log(f"profile {pid}: {run['date']} run {run['run_no']}, {len(run['changes'])} change(s)")
+        except Exception:
+            failed += 1; log(f"profile {pid}: failed\n{traceback.format_exc()}")
+    return ok, failed
+
+
 def main(argv):
     ap = argparse.ArgumentParser(prog="python3 -m app.jobs")
-    ap.add_argument("ids", nargs="*", type=int, help="profile ids")
+    ap.add_argument("slugs", nargs="*", help="profile slugs, as in /p/<slug>")
     ap.add_argument("--all", action="store_true", help="run every profile")
     ap.add_argument("--asof", type=dt.date.fromisoformat, help="YYYY-MM-DD: use the last close on or before this date")
     a = ap.parse_args(argv)
+    if a.all:
+        if a.asof: ap.error("--asof works with slugs, not --all")
+        ok, failed = run_all(); sys.exit(1 if failed else 0)
+    if not a.slugs: ap.error("give profile slugs or --all")
     c = db.connect()
-    ids = [p["id"] for p in db.list_profiles(c)] if a.all else a.ids
-    c.close()
-    if not ids: ap.error("give profile ids or --all")
-    for pid in ids:
-        run = run_profile(pid, a.asof)
-        print(f"profile {pid}: {run['date']} run {run['run_no']}, {len(run['changes'])} change(s)" + "".join(f"\n  {x['ticker']}: {'; '.join(x['why'])}" for x in run["changes"]))
+    try: profiles = [(s, db.get_profile_by_slug(c, s)) for s in a.slugs]
+    finally: c.close()
+    for slug, p in profiles:
+        if not p: sys.exit(f"no profile {slug}")
+        run = run_profile(p["id"], a.asof)
+        print(f"{slug}: {run['date']} run {run['run_no']}, {len(run['changes'])} change(s)" + "".join(f"\n  {x['ticker']}: {'; '.join(x['why'])}" for x in run["changes"]))
 
 
 if __name__ == "__main__":

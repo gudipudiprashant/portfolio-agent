@@ -1,35 +1,45 @@
 # Portfolio agent
 
-## Web app
-    ./run_app.sh            # http://localhost:8000  (PORT=9000 ./run_app.sh to change)
+A web app that checks a stock portfolio against your own investment thesis. Claude (Haiku 5.5 by default) gives each holding a verdict (Hold, Add, Trim, Sell, Review, Watch) with a reason, and the page shows what changed since the last run.
 
-The page opens on your latest profile. Saving the form updates that profile and runs a check, so
-"changed since last run" carries on. Use **New profile** for a separate portfolio with its own history.
-Every profile starts from a blank form: type your holdings in, or load a Zerodha holdings CSV.
-Data lives in `data/app.db` (SQLite).
+Python standard-library HTTP server · Postgres (Neon) via psycopg · Anthropic Messages API over urllib · Yahoo prices · deployed on Render's free tier · daily run from GitHub Actions.
 
-On a profile's page:
-- **Re-run check as of** a date runs the check on the last close on or before that date. Leave it empty for the latest prices.
-- **Past runs** switches between saved runs.
+## Deploy
 
-## Scheduled job
-    python3 -m app.jobs 1                      # re-run profile 1 with today's prices
-    python3 -m app.jobs --all                  # every profile
-    python3 -m app.jobs 1 --asof 2026-12-17    # as of an earlier date
+1. **Neon:** create a project and copy its connection string (it ends in `?sslmode=require`). Tables are created on first start.
+2. **Anthropic:** create an API key in the Claude Console for this deployment.
+3. **Render:** New → Blueprint, pick this repo. `render.yaml` creates a free web service and asks for:
+   - `DATABASE_URL`: the Neon connection string
+   - `ANTHROPIC_API_KEY`
+   - `RUN_SECRET`: a long random string, e.g. `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`
+4. **GitHub:** Settings → Secrets and variables → Actions, add `APP_URL` (your `https://….onrender.com`) and the same `RUN_SECRET`. `.github/workflows/run-daily.yml` then calls `POST /run-daily` at 23:30 UTC (05:00 IST) every day. Run it once by hand from the Actions tab to check it.
+5. **Optional, to move existing local data:** `DATABASE_URL=… .venv/bin/python -m app.migrate_sqlite data/app.db` prints the new private URL of each profile.
+
+## Run locally
+
+    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+    export DATABASE_URL=…          # e.g. a Neon dev branch
+    export ANTHROPIC_API_KEY=…
+    ./run_app.sh                   # http://localhost:8000
+
+## How it behaves
+
+- Each profile lives at a private, unguessable `/p/<slug>` URL. A cookie sends you back to your own profile, and nothing lists other people's.
+- Saving the form updates that profile and runs a check. **Re-run check** takes an optional "as of" date.
+- Each profile gets at most `CHECKS_PER_PROFILE` checks a day (default 10, the daily run included), and the whole app at most `CHECKS_PER_DAY` (default 50) as a backstop, since anyone can create a profile. Days reset at midnight India time.
+- Each run stores prices, the 52-week range, verdicts, reasons, the exact prompt, Claude's raw reply and its token cost.
+
+## Command line
+
+    .venv/bin/python -m app.jobs --all                     # re-check every profile
+    .venv/bin/python -m app.jobs <slug> --asof 2026-12-17  # one profile, as of a past date
 
 ## Layout
-- `agent/`: the agent. It doesn't touch storage, so the web app and a scheduled job both call `agent.run_check(...)`.
-  - `prices.py`: Yahoo prices (moved from prices.py).
-  - `check.py` and `prompt.md`: the thesis check (Claude).
-  - `changes.py`: hysteresis and cooldown diff (moved from compare.py).
-- `app/`: the web app. `server.py` (stdlib), `db.py` (SQLite), `jobs.py` (run a stored profile).
 
-Thresholds (stretch, small position, buffer, cooldown) are in `agent/thresholds.toml` and apply to every profile.
-A re-run on the same price date replaces that day's run, so changes show from the next trading day.
+- `agent/`: the check, with no storage. `prices.py` (Yahoo), `check.py` and `prompt.md` (Claude), `changes.py` (hysteresis diff), `thresholds.toml`.
+- `app/`: `server.py` (HTTP), `db.py` (Postgres), `jobs.py` (runs stored profiles), `migrate_sqlite.py` (one-off import), `templates/`, `static/`.
+- Deploy: `render.yaml`, `requirements.txt`, `.python-version`, `.github/workflows/run-daily.yml`.
 
 ## TODO
-- [ ] Move the thesis check from the `claude` CLI to the Anthropic API. Only `agent/check.py::_ask_claude` changes.
 - [ ] Convert the thesis into rules, so verdicts stay steady between runs. Details in CLAUDE.md.
 - [ ] Thesis builder: help the user write their thesis, then turn it into quantitative rules where possible. Details in CLAUDE.md.
-
-Verdicts: KEEP, ADD, TRIM, SELL, REVIEW and WATCH, defined in `agent/prompt.md`.

@@ -1,0 +1,22 @@
+# Render Blueprint: one free web service. Secrets are entered in the Render dashboard (sync: false), never committed.
+services:
+  - type: web
+    name: portfolio-agent
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.server      # binds 0.0.0.0 on Render's PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: DATABASE_URL                   # Neon connection string (with sslmode=require)
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: RUN_SECRET                     # shared with the GitHub Actions secret of the same name
+        sync: false
+      - key: CLAUDE_MODEL                   # claude-haiku-5-5 (default), claude-sonnet-5-6 or claude-opus-5-6
+        value: claude-haiku-5-5
+      - key: CHECKS_PER_PROFILE             # max checks per profile per day (midnight India time), daily run included
+        value: "10"
+      - key: CHECKS_PER_DAY                 # backstop across all profiles, since anyone can create a profile
+        value: "50"

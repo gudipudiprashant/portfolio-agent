@@ -1,0 +1,22 @@
+name: Daily portfolio check
+
+on:
+  schedule:
+    - cron: "30 23 * * *"   # 23:30 UTC = 05:00 IST, after the previous day's NSE close
+  workflow_dispatch: {}      # lets you run it by hand from the Actions tab
+
+jobs:
+  run-daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Trigger /run-daily
+        env:
+          APP_URL: ${{ secrets.APP_URL }}         # e.g. https://portfolio-agent.onrender.com
+          RUN_SECRET: ${{ secrets.RUN_SECRET }}
+        run: |
+          # A free Render service sleeps when idle and takes about a minute to wake, hence the long timeout and retries.
+          curl --fail-with-body --silent --show-error \
+            --max-time 180 --retry 3 --retry-delay 30 --retry-all-errors \
+            -X POST -H "X-Run-Secret: ${RUN_SECRET}" \
+            "${APP_URL%/}/run-daily"
